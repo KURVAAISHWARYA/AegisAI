@@ -5,6 +5,16 @@ const NEBIUS_URL = "https://api.studio.nebius.ai/v1/chat/completions";
 const TAVILY_URL = "https://api.tavily.com/search";
 
 const MAX_FIELD = 20000;
+const RATE_LIMIT_PER_MINUTE = 20;
+const NEBIUS_TIMEOUT_MS = 60000;
+const TAVILY_TIMEOUT_MS = 20000;
+
+const VALID_STATUSES = new Set(["new", "needs_info", "investigating", "ready", "resolved"]);
+const VALID_PRIORITIES = new Set(["low", "medium", "high", "urgent"]);
+const VALID_FIELDS = new Set([
+  "description", "expected_behaviour", "actual_behaviour", "technology", "version",
+  "os", "error_message", "steps_to_reproduce", "logs", "other",
+]);
 
 interface IssueInput {
   title?: string;
@@ -21,12 +31,24 @@ interface IssueInput {
 }
 
 interface AnalysisRequest {
-  action: "analyze" | "questions" | "compare" | "evaluate" | "reanalyze";
-  issue: IssueInput;
-  answers?: Record<string, string>;
+  action: "analyze" | "questions" | "compare" | "evaluate" | "similar" | "research" | "export" | "save_answers" | "history";
+  issue?: IssueInput;
+  answers?: Array<{ question?: string; answer?: string; field?: string; round?: number }>;
   previousAnalysis?: Record<string, unknown> | null;
   similarIssues?: Array<Record<string, unknown>>;
   research?: Array<Record<string, unknown>>;
+  issueId?: string;
+  status?: string;
+  priority?: string | null;
+  format?: string;
+  queries?: unknown[];
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
 }
 
 function clamp(value: unknown, max = MAX_FIELD): string {
@@ -79,16 +101,9 @@ function sanitizeResearch(list: unknown): Array<Record<string, unknown>> {
   });
 }
 
-function json(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
-  });
-}
-
 async function callNebius(apiKey: string, messages: Array<{ role: string; content: string }>, maxTokens: number): Promise<string> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 60000);
+  const timeout = setTimeout(() => controller.abort(), NEBIUS_TIMEOUT_MS);
   try {
     const res = await fetch(NEBIUS_URL, {
       method: "POST",
@@ -147,7 +162,7 @@ async function runTavily(apiKey: string, queries: string[]): Promise<Array<{ tit
   const results: Array<{ title: string; url: string; content: string }> = [];
   for (const query of queries.slice(0, 4)) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const timeout = setTimeout(() => controller.abort(), TAVILY_TIMEOUT_MS);
     try {
       const res = await fetch(TAVILY_URL, {
         method: "POST",
@@ -275,6 +290,84 @@ function evaluateMessages(
   ];
 }
 
+const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+
+async function postgrest<T>(
+  path: string,
+  init: { method: string; body?: unknown; prefer?: string },
+): Promise<{ data: T | null; status: number; error: string | null }> {
+  const url = Deno.env.get("SUPABASE_URL");
+  if (!url || !SERVICE_ROLE) throw new Error("Database configuration is missing for this function.");
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${SERVICE_ROLE}`,
+    apikey: SERVICE_ROLE,
+    "Content-Type": "application/json",
+  };
+  if (init.prefer) headers.Prefer = init.prefer;
+  const res = await fetch(`${url}/rest/v1/${path}`, {
+    method: init.method,
+    headers,
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+  });
+  const text = await res.text().catch(() => "");
+  let data: T | null = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const message = (data as { message?: string } | null)?.message ?? text.slice(0, 300) ?? res.statusText;
+    return { data: null, status: res.status, error: message };
+  }
+  return { data, status: res.status, error: null };
+}
+
+async function checkRateLimit(): Promise<boolean> {
+  const windowStart = new Date(Math.floor(Date.now() / 60000) * 60000).toISOString();
+  const { data, error } = await postgrest<Array<{ count: number }>>(
+    `rate_limit_hits?window_start=eq.${windowStart}&select=count`,
+    { method: "GET" },
+  );
+  if (error) return true; // fail-open on transient DB errors
+  const current = data?.[0]?.count ?? 0;
+  if (current >= RATE_LIMIT_PER_MINUTE) return false;
+  if (current === 0) {
+    await postgrest("rate_limit_hits", {
+      method: "POST",
+      body: { window_start: windowStart, count: 1 },
+      prefer: "resolution=ignore-duplicates",
+    });
+  } else {
+    await postgrest(`rate_limit_hits?window_start=eq.${windowStart}&count=eq.${current}`, {
+      method: "PATCH",
+      body: { count: current + 1 },
+    });
+  }
+  return true;
+}
+
+function toCsv(rows: Array<Record<string, unknown>>): string {
+  const headers = [
+    "id", "title", "description", "expected_behaviour", "actual_behaviour", "language", "technology",
+    "version", "os", "error_message", "steps_to_reproduce", "logs", "reporter_name", "status",
+    "priority", "priority_reason", "category", "summary", "is_demo", "created_at", "updated_at",
+  ];
+  const escape = (value: unknown): string => {
+    if (value === null || value === undefined) return "";
+    const str = String(value);
+    if (/[",\n\r]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+    return str;
+  };
+  const lines = [headers.join(",")];
+  for (const row of rows) {
+    lines.push(headers.map((h) => escape(row[h])).join(","));
+  }
+  return lines.join("\r\n");
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -287,12 +380,123 @@ Deno.serve(async (req: Request) => {
     return json({ error: "Invalid JSON body." }, 400);
   }
 
-  const nebiusKey = Deno.env.get("NEBIUS_API_KEY");
-  const tavilyKey = Deno.env.get("TAVILY_API_KEY");
-
-  const actions: Array<AnalysisRequest["action"]> = ["analyze", "questions", "compare", "evaluate", "reanalyze"];
+  const actions: Array<AnalysisRequest["action"]> = [
+    "analyze", "questions", "compare", "evaluate", "similar", "research", "export", "save_answers", "history",
+  ];
   if (!body.action || !actions.includes(body.action)) {
-    return json({ error: "Unknown action. Expected one of: analyze, questions, compare, evaluate, reanalyze." }, 400);
+    return json({ error: "Unknown action. Expected one of: analyze, questions, compare, evaluate, similar, research, export, save_answers, history." }, 400);
+  }
+  const action = body.action;
+
+  // CSV export: served from the database directly, no AI or external search needed.
+  if (action === "export") {
+    try {
+      const { data, error } = await postgrest<Array<Record<string, unknown>>>(
+        "issues?select=id,title,description,expected_behaviour,actual_behaviour,language,technology,version,os,error_message,steps_to_reproduce,logs,reporter_name,status,priority,priority_reason,category,summary,is_demo,created_at,updated_at&order=created_at.desc&limit=10000",
+        { method: "GET" },
+      );
+      if (error) return json({ error: `Could not export issues: ${error}` }, 500);
+      return json({ csv: toCsv(data ?? []) });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Export failed." }, 500);
+    }
+  }
+
+  // Semantic/keyword candidate shortlisting: server-side Postgres full-text search.
+  if (action === "similar") {
+    const issue = sanitizeIssue(body.issue);
+    if (!issue.title?.trim()) return json({ error: "An issue title is required." }, 400);
+    const { issueId } = body;
+    try {
+      const text = [issue.title, issue.error_message, issue.description].filter(Boolean).join(" ").slice(0, 500);
+      const tsQuery = text.replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 2).slice(0, 30).join(" | ");
+      const select = "id,title,description,technology,category,error_message,status,priority";
+      const params = new URLSearchParams();
+      params.set("select", select);
+      if (tsQuery) params.set("search_vector", `pl.tsquery(${tsQuery})`);
+      params.set("order", "created_at.desc");
+      params.set("limit", "8");
+      const { data, error } = await postgrest<Array<Record<string, unknown>>>(
+        `issues?${params.toString()}`,
+        { method: "GET" },
+      );
+      if (error) return json({ error: `Similarity search failed: ${error}` }, 500);
+      const filtered = (data ?? []).filter((row) => !issueId || row.id !== issueId);
+      return json({ similar: filtered });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Similarity search failed." }, 500);
+    }
+  }
+
+  if (action === "save_answers") {
+    const { issueId } = body;
+    if (!issueId || typeof issueId !== "string") return json({ error: "An issueId is required." }, 400);
+    const answers = Array.isArray(body.answers) ? body.answers : [];
+    const rows = answers
+      .map((a) => ({
+        issue_id: issueId,
+        question: clamp(a?.question, 2000).trim(),
+        answer: clamp(a?.answer, MAX_FIELD).trim(),
+        field: VALID_FIELDS.has(String(a?.field)) ? String(a?.field) : "other",
+        round: typeof a?.round === "number" && Number.isFinite(a.round) ? Math.max(1, Math.floor(a.round)) : 1,
+      }))
+      .filter((r) => r.question && r.answer);
+    if (!rows.length) return json({ error: "No valid answers were provided." }, 400);
+    try {
+      const { error } = await postgrest("issue_answers", { method: "POST", body: rows, prefer: "return=minimal" });
+      if (error) return json({ error: `Could not save answers: ${error}` }, 500);
+      return json({ saved: rows.length });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Saving answers failed." }, 500);
+    }
+  }
+
+  if (action === "history") {
+    const { issueId } = body;
+    if (!issueId || typeof issueId !== "string") return json({ error: "An issueId is required." }, 400);
+    try {
+      const params = new URLSearchParams();
+      params.set("select", "id,action,mode,created_at,result");
+      params.set("issue_id", `eq.${issueId}`);
+      params.set("order", "created_at.desc");
+      params.set("limit", "50");
+      const { data, error } = await postgrest<Array<Record<string, unknown>>>(`investigation_history?${params.toString()}`, { method: "GET" });
+      if (error) return json({ error: `Could not load history: ${error}` }, 500);
+      return json({ history: data ?? [] });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Loading history failed." }, 500);
+    }
+  }
+
+  if (action === "research") {
+    const queryList = Array.isArray(body.queries)
+      ? body.queries.filter((q): q is string => typeof q === "string").slice(0, 4).map((q) => q.slice(0, 300))
+      : [];
+    const tavilyKey = Deno.env.get("TAVILY_API_KEY");
+    if (!tavilyKey) return json({ error: "TAVILY_API_KEY is not configured for this deployment." }, 503);
+    if (!queryList.length) return json({ error: "At least one search query is required." }, 400);
+    try {
+      const research = await runTavily(tavilyKey, queryList);
+      return json({ research, researchError: research.length ? null : "No search results were returned for these queries." });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Tavily search failed." }, 500);
+    }
+  }
+
+  // All remaining actions require Nebius.
+  const nebiusKey = Deno.env.get("NEBIUS_API_KEY");
+  if (!nebiusKey) {
+    return json({ error: "NEBIUS_API_KEY is not configured for this deployment." }, 503);
+  }
+
+  if (!(await checkRateLimit())) {
+    return json({ error: "Too many analysis requests. Please wait a minute and try again." }, 429);
+  }
+
+  const needsTavily = action === "analyze";
+  const tavilyKey = Deno.env.get("TAVILY_API_KEY");
+  if (needsTavily && !tavilyKey) {
+    return json({ error: "TAVILY_API_KEY is not configured for this deployment." }, 503);
   }
 
   const issue = sanitizeIssue(body.issue);
@@ -300,37 +504,27 @@ Deno.serve(async (req: Request) => {
     return json({ error: "An issue title is required." }, 400);
   }
 
-  const needsNebius = true;
-  const needsTavily = body.action === "analyze" || body.action === "reanalyze";
-
-  if (needsNebius && !nebiusKey) {
-    return json({ error: "NEBIUS_API_KEY is not configured for this deployment." }, 503);
-  }
-  if (needsTavily && !tavilyKey) {
-    return json({ error: "TAVILY_API_KEY is not configured for this deployment." }, 503);
-  }
-
   try {
-    if (body.action === "questions") {
-      const raw = await callNebius(nebiusKey!, questionsMessages(issue, body.previousAnalysis ?? null), 1400);
+    if (action === "questions") {
+      const raw = await callNebius(nebiusKey, questionsMessages(issue, body.previousAnalysis ?? null), 1400);
       return json({ questions: extractJson(raw) });
     }
 
-    if (body.action === "compare") {
+    if (action === "compare") {
       const similar = sanitizeSimilarIssues(body.similarIssues);
       if (!similar.length) return json({ error: "No similar issues were provided to compare." }, 400);
-      const raw = await callNebius(nebiusKey!, compareMessages(issue, similar), 2500);
+      const raw = await callNebius(nebiusKey, compareMessages(issue, similar), 2500);
       return json({ comparison: extractJson(raw) });
     }
 
-    if (body.action === "evaluate") {
+    if (action === "evaluate") {
       const similar = sanitizeSimilarIssues(body.similarIssues);
       const research = sanitizeResearch(body.research);
-      const raw = await callNebius(nebiusKey!, evaluateMessages(issue, similar, research), 3500);
+      const raw = await callNebius(nebiusKey, evaluateMessages(issue, similar, research), 3500);
       return json({ evaluation: extractJson(raw) });
     }
 
-    const raw = await callNebius(nebiusKey!, analysisMessages(issue), 3500);
+    const raw = await callNebius(nebiusKey, analysisMessages(issue), 3500);
     const analysis = extractJson(raw);
 
     let queries: string[] = [];
@@ -341,7 +535,7 @@ Deno.serve(async (req: Request) => {
         .map((q) => q.slice(0, 300));
     }
     if (!queries.length) {
-      const fallbackRaw = await callNebius(nebiusKey!, [
+      const fallbackRaw = await callNebius(nebiusKey, [
         { role: "system", content: SYSTEM_BASE },
         { role: "user", content: searchQueriesPrompt(issue) },
       ], 300);

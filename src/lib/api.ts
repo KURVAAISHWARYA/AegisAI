@@ -80,8 +80,12 @@ export async function deleteIssue(id: string): Promise<void> {
   if (error) throw new Error(`Could not delete the issue: ${error.message}`);
 }
 
-/** Save answers into the stored issue fields, so the report improves over time. */
-export async function saveAnswers(issue: Issue, answers: Array<{ question: string; answer: string; field: string }>): Promise<Issue> {
+/** Save answers into the stored issue fields, plus a durable question/answer record. */
+export async function saveAnswers(
+  issue: Issue,
+  answers: Array<{ question: string; answer: string; field: string }>,
+  round = 1,
+): Promise<Issue> {
   const merged = applyAnswers(
     {
       title: issue.title ?? '',
@@ -118,6 +122,16 @@ export async function saveAnswers(issue: Issue, answers: Array<{ question: strin
     .select()
     .single();
   if (error) throw new Error(`Could not save the answers: ${error.message}`);
+  // Durable answer records: failure here must not fail the whole save.
+  try {
+    await callAnalyze({
+      action: 'save_answers',
+      issueId: issue.id,
+      answers: answers.map((a) => ({ ...a, round })),
+    });
+  } catch (err) {
+    console.warn('Answer record save failed:', err);
+  }
   return data as Issue;
 }
 
@@ -137,13 +151,22 @@ function issueToInput(issue: Issue): Record<string, unknown> {
   };
 }
 
+/** Server-side candidate shortlisting: Postgres full-text search over existing issues. */
+export async function fetchSimilarCandidates(issue: Issue): Promise<SimilarCandidate[]> {
+  const data = await callAnalyze({
+    action: 'similar',
+    issue: issueToInput(issue),
+    issueId: issue.id,
+  });
+  return Array.isArray(data.similar) ? (data.similar as SimilarCandidate[]) : [];
+}
+
 /**
  * Full investigation pipeline: Nebius analysis + Tavily research + Nebius comparison
- * against similar historical issues. Every step is live; failures throw.
+ * against server-shortlisted historical issues. Every step is live; failures throw.
  */
 export async function runInvestigation(issue: Issue, candidates: SimilarCandidate[]): Promise<InvestigationResult> {
-  const payload = { action: 'analyze', issue: issueToInput(issue) };
-  const data = await callAnalyze(payload);
+  const data = await callAnalyze({ action: 'analyze', issue: issueToInput(issue) });
 
   const analysis = (data.analysis ?? {}) as Record<string, unknown>;
   const research = Array.isArray(data.research) ? (data.research as Array<Record<string, unknown>>) : [];
@@ -264,3 +287,47 @@ export async function updateStatus(id: string, status: IssueStatus): Promise<voi
 export async function updatePriority(id: string, priority: Priority | null, reason: string | null): Promise<void> {
   await updateIssue(id, { priority, priority_reason: reason });
 }
+
+export interface HistoryEntry {
+  id: string;
+  action: string;
+  mode: string;
+  created_at: string;
+  result: Record<string, unknown>;
+}
+
+export async function fetchHistory(issueId: string): Promise<HistoryEntry[]> {
+  const data = await callAnalyze({ action: 'history', issueId });
+  return Array.isArray(data.history) ? (data.history as HistoryEntry[]) : [];
+}
+
+export async function recordHistory(issueId: string, action: string, result: InvestigationResult, mode: 'live' | 'demo' = 'live'): Promise<void> {
+  const { error } = await supabase
+    .from('investigation_history')
+    .insert({ issue_id: issueId, action, result, mode });
+  if (error) console.warn('History record save failed:', error.message);
+}
+
+export async function exportIssuesCsv(): Promise<string> {
+  const data = await callAnalyze({ action: 'export' });
+  if (typeof data.csv !== 'string') throw new Error('Export returned an unexpected response.');
+  return data.csv;
+}
+
+function downloadCsv(csv: string): void {
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `issuemate-issues-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export async function downloadIssuesCsv(): Promise<void> {
+  downloadCsv(await exportIssuesCsv());
+}
+
+function issueToInput(issue: Issue): Record<string, unknown> {

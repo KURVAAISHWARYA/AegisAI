@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Loader2, Search } from 'lucide-react';
+import { Loader2, Search, Download } from 'lucide-react';
 import type { Issue } from '@/types';
-import { fetchIssues } from '@/lib/api';
+import { fetchIssues, downloadIssuesCsv } from '@/lib/api';
 import { IssueCard } from '@/components/IssueCard';
 import { ErrorBanner, PageHeader, EmptyState } from '@/components/ui';
 import { Search as SearchIcon } from 'lucide-react';
@@ -14,6 +14,20 @@ export function IssueList() {
   const [error, setError] = useState<string | null>(null);
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      await downloadIssuesCsv();
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : 'Unknown error');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const status = params.get('status') ?? '';
   const priority = params.get('priority') ?? '';
@@ -67,7 +81,16 @@ export function IssueList() {
 
   return (
     <div>
-      <PageHeader title="Issues" subtitle={`${filtered.length} of ${issues.length} reports shown.`} />
+      <PageHeader
+        title="Issues"
+        subtitle={`${filtered.length} of ${issues.length} reports shown.`}
+        action={
+          <button onClick={handleExport} disabled={exporting} className="btn-secondary">
+            {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />} Export CSV
+          </button>
+        }
+      />
+      {exportError ? <ErrorBanner message={`Export failed: ${exportError}`} /> : null}
       {error ? <ErrorBanner message={error} onRetry={load} /> : null}
       <div className="card p-4 mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <div className="relative lg:col-span-1">

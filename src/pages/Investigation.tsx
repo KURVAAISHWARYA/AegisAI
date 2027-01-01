@@ -7,11 +7,14 @@ import {
 } from 'lucide-react';
 import type { Hypothesis, Issue, InvestigationResult } from '@/types';
 import {
-  compareIssues, deleteIssue, fetchIssues, generateMoreQuestions, runInvestigation, reEvaluateEvidence, saveAnswers,
+  compareIssues, deleteIssue, fetchHistory, fetchIssues, fetchSimilarCandidates, generateMoreQuestions,
+  runInvestigation, reEvaluateEvidence, saveAnswers, recordHistory,
 } from '@/lib/api';
 import { ErrorBanner, PageHeader, Spinner } from '@/components/ui';
 import { StatusSelect, PrioritySelect } from '@/components/IssueCard';
-import { statusLabel, statusStyle, priorityStyle, timeAgo, shortlistSimilar } from '@/lib/utils';
+import { statusLabel, statusStyle, priorityStyle, timeAgo, shortlistSimilar, type SimilarCandidate } from '@/lib/utils';
+import type { HistoryEntry } from '@/lib/api';
+import { History as HistoryIcon } from 'lucide-react';
 
 const CONFIDENCE_STYLES: Record<string, string> = {
   low: 'bg-surface-200 text-surface-700 dark:bg-surface-800 dark:text-surface-300',
@@ -297,14 +300,25 @@ export function Investigation() {
     );
   }, [issue, others]);
 
+  const loadCandidates = async (): Promise<SimilarCandidate[]> => {
+    try {
+      const serverCandidates = await fetchSimilarCandidates(issue);
+      return serverCandidates.length ? serverCandidates : candidates;
+    } catch {
+      return candidates;
+    }
+  };
+
   const investigate = async () => {
     if (!issue) return;
     setInvestigating(true);
     setError(null);
     try {
-      const result = await runInvestigation(issue, candidates);
+      const activeCandidates = await loadCandidates();
+      const result = await runInvestigation(issue, activeCandidates);
       setInvestigation(result);
       setIssue((prev) => (prev ? { ...prev, ...resultToPatch(result) } : prev));
+      recordHistory(issue.id, 'analyze', result);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
@@ -337,14 +351,28 @@ export function Investigation() {
     }
   };
 
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const loadHistory = async () => {
+    if (!issue) return;
+    try {
+      setHistory(await fetchHistory(issue.id));
+      setShowHistory(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Unknown error');
+    }
+  };
+
   const reEvaluate = async () => {
     if (!issue || !investigation) return;
     setEvaluating(true);
     setError(null);
     try {
-      const updated = await reEvaluateEvidence(issue, candidates);
+      const activeCandidates = await loadCandidates();
+      const updated = await reEvaluateEvidence(issue, activeCandidates);
       setInvestigation(updated);
       setIssue((prev) => (prev ? { ...prev, ...resultToPatch(updated) } : prev));
+      recordHistory(issue.id, 'evaluate', updated);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
@@ -444,6 +472,9 @@ export function Investigation() {
             </button>
             <button onClick={reEvaluate} disabled={evaluating} className="btn-secondary">
               {evaluating ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Re-evaluate evidence
+            </button>
+            <button onClick={loadHistory} className="btn-secondary">
+              <HistoryIcon className="h-4 w-4" /> History
             </button>
             <button onClick={investigate} disabled={investigating} className="btn-secondary">
               <RefreshCw className="h-4 w-4" /> Re-run full investigation
@@ -604,6 +635,25 @@ export function Investigation() {
               </Section>
             ) : null}
           </div>
+
+          {showHistory ? (
+            <Section title="Investigation history" icon={HistoryIcon} count={history.length}>
+              {history.length ? (
+                <ul className="space-y-2 text-sm">
+                  {history.map((h) => (
+                    <li key={h.id} className="flex items-center gap-3 rounded-lg border border-surface-200 dark:border-surface-800 p-3">
+                      <span className="badge bg-surface-100 text-surface-600 dark:bg-surface-800 dark:text-surface-300">{h.action}</span>
+                      <span className="text-xs text-surface-400">{new Date(h.created_at).toLocaleString()}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-sm text-surface-500 dark:text-surface-400">
+                  No history recorded yet. Every investigation run from now on is saved here.
+                </p>
+              )}
+            </Section>
+          ) : null}
 
           {candidates.length ? (
             <p className="text-xs text-surface-400">
