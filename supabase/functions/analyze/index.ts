@@ -158,8 +158,13 @@ function searchQueriesPrompt(issue: IssueInput): string {
   return `Given this bug report, produce 2-4 targeted web search queries to find official documentation, error explanations, or known issues.\nTechnology: ${tech}. ${err} ${desc}\nReturn only JSON: {"queries": ["query 1", "query 2"]}`;
 }
 
-async function runTavily(apiKey: string, queries: string[]): Promise<Array<{ title: string; url: string; content: string }>> {
+async function runTavily(
+  apiKey: string,
+  queries: string[],
+): Promise<{ results: Array<{ title: string; url: string; content: string }>; errors: string[] }> {
   const results: Array<{ title: string; url: string; content: string }> = [];
+  const errors: string[] = [];
+
   for (const query of queries.slice(0, 4)) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), TAVILY_TIMEOUT_MS);
@@ -177,7 +182,8 @@ async function runTavily(apiKey: string, queries: string[]): Promise<Array<{ tit
       });
       if (!res.ok) {
         const detail = await res.text().catch(() => "");
-        throw new Error(`Tavily search failed (${res.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
+        errors.push(`Tavily (${res.status}) for "${query.slice(0, 40)}"${detail ? `: ${detail.slice(0, 120)}` : ""}`);
+        continue;
       }
       const data = await res.json();
       if (Array.isArray(data?.results)) {
@@ -191,11 +197,14 @@ async function runTavily(apiKey: string, queries: string[]): Promise<Array<{ tit
           }
         }
       }
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : `Search failed for "${query.slice(0, 40)}"`);
     } finally {
       clearTimeout(timeout);
     }
   }
-  return results.slice(0, 8);
+
+  return { results: results.slice(0, 8), errors };
 }
 
 const SYSTEM_BASE =
@@ -476,8 +485,15 @@ Deno.serve(async (req: Request) => {
     if (!tavilyKey) return json({ error: "TAVILY_API_KEY is not configured for this deployment." }, 503);
     if (!queryList.length) return json({ error: "At least one search query is required." }, 400);
     try {
-      const research = await runTavily(tavilyKey, queryList);
-      return json({ research, researchError: research.length ? null : "No search results were returned for these queries." });
+      const { results: research, errors } = await runTavily(tavilyKey, queryList);
+      return json({
+        research,
+        researchError: research.length
+          ? null
+          : errors.length
+            ? errors.join(" | ")
+            : "No search results were returned for these queries.",
+      });
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : "Tavily search failed." }, 500);
     }
@@ -493,11 +509,7 @@ Deno.serve(async (req: Request) => {
     return json({ error: "Too many analysis requests. Please wait a minute and try again." }, 429);
   }
 
-  const needsTavily = action === "analyze";
-  const tavilyKey = Deno.env.get("TAVILY_API_KEY");
-  if (needsTavily && !tavilyKey) {
-    return json({ error: "TAVILY_API_KEY is not configured for this deployment." }, 503);
-  }
+  const tavilyKey = Deno.env.get("TAVILY_API_KEY") ?? "";
 
   const issue = sanitizeIssue(body.issue);
   if (!issue.title || !issue.title.trim()) {
@@ -547,15 +559,21 @@ Deno.serve(async (req: Request) => {
 
     let research: Array<{ title: string; url: string; content: string }> = [];
     let researchError: string | null = null;
-    if (queries.length) {
-      try {
-        research = await runTavily(tavilyKey!, queries);
-      } catch (err) {
-        researchError = err instanceof Error ? err.message : "Tavily search failed.";
+    if (!tavilyKey) {
+      researchError = "External research skipped: TAVILY_API_KEY is not configured.";
+    } else if (queries.length) {
+      const { results, errors } = await runTavily(tavilyKey, queries);
+      research = results;
+      if (!research.length && errors.length) {
+        researchError = errors.join(" | ");
       }
     }
 
-    return json({ analysis, research, researchError: researchError ?? (research.length ? null : "No search results were returned for these queries.") });
+    return json({
+      analysis,
+      research,
+      researchError: researchError ?? (research.length ? null : "No search results were returned for these queries."),
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unexpected server error.";
     return json({ error: message }, 500);
